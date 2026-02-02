@@ -12,6 +12,10 @@ function sleep(s) {
     return new Promise(resolve => setTimeout(resolve, s * 1000));
 }
 
+function getPlatform() {
+    if (window.location.hostname.includes('deepseek')) return 'deepseek';
+    return 'chatgpt';
+}
 
 // ------ HELPERS ------ // 
 function downloadFile(filename, content, type) {
@@ -50,6 +54,65 @@ function exportToPDF(html) {
     win.close()
 }
 
+function parseHTMLtoMarkdown(element) {
+    const clone = element.cloneNode(true);
+    const katexBlocks = clone.querySelectorAll('.katex');
+
+    katexBlocks.forEach(block => {
+        const annotation = block.querySelector('annotation[encoding="application/x-tex"]');
+        if(annotation){
+            const latex = annotation.textContent.trim();
+            block.replaceWith(document.createTextNode(` $$${latex}$$ `));
+        } else {
+            const mathML = block.querySelector('.katex-mathml');
+            if (mathML) mathML.remove();
+        }
+    });
+    
+    const tables = clone.querySelectorAll('table');
+    tables.forEach(table => {
+        let tableMd = "\n\n";
+        const rows = table.querySelectorAll('tr');
+        
+        rows.forEach((row, rowIndex) => {
+            const cells = row.querySelectorAll('th, td');
+            const cellText = Array.from(cells).map(c => c.innerText.trim().replace(/\n/g, ' ')).join(' | ');
+            tableMd += `| ${cellText} |\n`;
+
+            if(rowIndex === 0){
+                const separator = Array.from(cells).map(() => '---').join(' | ');
+                tableMd += `| ${separator} |\n`;
+            }
+        });
+        
+        tableMd += "\n";
+        table.replaceWith(document.createTextNode(tableMd));
+    });
+
+    const codeBlocks = clone.querySelectorAll('pre');
+    codeBlocks.forEach(pre => {
+        const code = pre.querySelector('code');
+        let lang = "";
+        if(code){
+             const classList = code.className || "";
+             const match = classList.match(/language-(\w+)/);
+             if(match){
+                lang = match[1];
+             } 
+        }
+        
+        const copyBtn = pre.querySelector('.ds-icon-button, button'); 
+        if(copyBtn){
+            copyBtn.remove();
+        } 
+        const codeContent = (code ? code.innerText : pre.innerText).trim();
+        const codeMd = `\n\`\`\`${lang}\n${codeContent}\n\`\`\`\n`;
+        pre.replaceWith(document.createTextNode(codeMd));
+    });
+
+    return clone.innerText;
+}
+
 // ------ MAIN INITIALIZATION ------ //
 async function initialize(restart = false) {
     if (restart) {
@@ -62,24 +125,32 @@ async function initialize(restart = false) {
 
     console.log("Content script loaded")
 
-    const chatWindow = document.querySelector('body div > main.relative div[role="presentation"]')
+    const platform = getPlatform();
+    let chatWindow, topMenu;
+    
+    if (platform === 'chatgpt') {
+        chatWindow = document.querySelector('main');
+        topMenu = document.querySelector('#page-header');
+    } else {
+        const areas = document.querySelectorAll('.ds-scroll-area');
+        chatWindow = areas.length > 0 ? areas[areas.length - 1] : null;
+        topMenu = document.querySelector('._2be88ba'); 
+    }
+
     if (!chatWindow || chatWindow == undefined) {
         console.log("Chat window not found")
         return
     }
-
     console.log("Chat window found")
 
-    const topMenu = chatWindow.querySelector('.bg-token-main-surface-primary')
     if (!topMenu || topMenu == undefined) {
         console.log("Top menu not found")
         return
     }
-
     topMenu.classList.remove('justify-between')
     topMenu.classList.add('top_menu')
-
     console.log("Top menu found")
+
     const popupBtn = document.createElement('button')
     popupBtn.innerHTML = EXPORT_MSG
     popupBtn.className = "export_btn"
@@ -354,7 +425,17 @@ function exportChatContent(chatWindow, popupBtn) {
     console.log("Exporting chat")
     popupBtn.innerHTML = EXPORTING_MSG
 
-    chatMessages = chatWindow.querySelectorAll('article[data-testid*="conversation-turn"]')
+    const platform = getPlatform();
+    let chatMessages = [];
+
+    if (platform === 'chatgpt') {
+        chatMessages = chatWindow.querySelectorAll(
+        'article[data-testid*="conversation-turn"]'
+        );
+    } else {
+        chatMessages = document.querySelectorAll('.ds-message');
+    }
+
     if (!chatMessages || chatMessages == undefined || chatMessages.length == 0) {
         console.log("Chat messages not found")
         popupBtn.innerHTML = EXPORT_MSG
@@ -374,15 +455,38 @@ function exportChatContent(chatWindow, popupBtn) {
             continue
         }
 
-        let chatContent = chatMessage.innerText
-
-        if (i % 2 == 0) {
-            segregatedMessages.user.push(chatContent)
-        } else {
-            segregatedMessages.ai.push(chatContent)
+        let rawText;
+        if(platform === 'deepseek'){
+            rawText = parseHTMLtoMarkdown(chatMessage).trim();
+        }else{
+            rawText = chatMessage.innerText.replace(/Regenerate|Copy/g, '').trim();
         }
 
-        allMessages.push(chatContent)
+        rawText = rawText.replace(/Regenerate|Copy|Download/g, '').trim();
+        if (!rawText) continue;
+
+        let isUser;
+        if (platform === 'chatgpt') {
+            isUser = (i % 2 === 0);
+        } else {
+            isUser = !chatMessage.querySelector('.ds-markdown');
+        }
+
+        let labeledContent;
+        if (platform === 'chatgpt') {
+            labeledContent = rawText;
+        } else {
+            const sender = isUser ? "You" : "DeepSeek";
+            labeledContent = `[${sender}]:\n${rawText}`;
+        }
+
+        if (isUser) {
+            segregatedMessages.user.push(labeledContent);
+        } else {
+            segregatedMessages.ai.push(labeledContent);
+        }
+
+        allMessages.push(labeledContent)
     }
 
     let exportData = allMessages
@@ -399,15 +503,16 @@ function exportChatContent(chatWindow, popupBtn) {
         },
         csv: () => {
             const rows = exportData.map(msg => `"${msg.replace(/"/g, '""')}"`);
-            downloadFile("chat.csv", rows.join("\n"), "text/csv");
+            downloadFile("chat.csv", "\uFEFF" + rows.join("\n"), "text/csv;charset=utf-8");
         },
         plain_text: () => {
-            downloadFile("chat.txt", exportData.join("\n\n"), "text/plain");
+            downloadFile("chat.txt", exportData.join("\n\n"), "text/plain;charset=utf-8");
         },
         word_text: () => {
-            const html = exportData.map(m => `<p>${escapeHTML(m)}</p>`).join("");
-            const wordDoc = `<html><body>${html}</body></html>`;
-            downloadFile("chat.doc", wordDoc, "application/msword");
+            const html = exportData.map(m => `<p style="font-family: Arial, sans-serif; white-space: pre-wrap;">${escapeHTML(m)}</p>`).join("");
+            const wordDoc = `<html xmlns:o='urn:schemas-microsoft-com:office:office' xmlns:w='urn:schemas-microsoft-com:office:word' xmlns='http://www.w3.org/TR/REC-html40'><head><meta http-equiv="Content-Type" content="text/html; charset=utf-8"><title>Export</title></head>
+                <body>${html}</body></html>`;
+            downloadFile("chat.doc", "\uFEFF" + wordDoc, "application/msword;charset=utf-8");
         },
         html: () => {
             const html = exportData.map(m => `<p>${escapeHTML(m)}</p>`).join("");
@@ -418,8 +523,8 @@ function exportChatContent(chatWindow, popupBtn) {
             exportToPDF(`<html><body>${html}</body></html>`);
         },
         markdown: () => {
-            const md = exportData.map(m => `- ${m}`).join("\n\n");
-            downloadFile("chat.md", md, "text/markdown");
+            const md = exportData.map(m => `### Message\n ${m}`).join("\n\n---\n\n");
+            downloadFile("chat.md", md, "text/markdown;charset=utf-8");
         }
     };
 
